@@ -27,8 +27,11 @@ var viewId = 0;              // 0 = file order
 var viewCount = 0;           // rows in the current non-zero view
 var sortColIndex = -1;
 var sortAsc = true;
+var appliedSortCol = -1;
+var appliedSortAsc = true;
 var filterText = '';
 var queryBusy = '';          // '', 'Filtering…' or 'Sorting…'
+var queryError = '';
 var querySeq = 0;
 
 var chunks = [];             // cached row ranges: { view, start, rows, ids, chars, used }
@@ -314,7 +317,8 @@ function render() {
   var first = Math.min(Math.floor(p / ROW_H), Math.max(0, n - 1));
   var sub = p - first * ROW_H;
   var visible = Math.ceil(viewport / ROW_H) + 1;
-  var start = Math.max(0, first - BUFFER_ROWS);
+  var above = Math.min(BUFFER_ROWS, Math.floor(Math.max(0, s - sub) / ROW_H));
+  var start = Math.max(0, first - above);
   var end = Math.min(n, first + visible + BUFFER_ROWS);
 
   var top = Math.max(0, s - sub - (first - start) * ROW_H);
@@ -423,12 +427,24 @@ function runQuery(label) {
   if (sourceChanged) return;
   var seq = ++querySeq;
   queryBusy = label;
+  queryError = '';
   updateStatus();
   window.webkit.messageHandlers.csv.postMessage({
     op: 'query', filter: filterText, sortColumn: sortColIndex, ascending: sortAsc
   }).then(function(reply) {
     if (seq !== querySeq || !reply || reply.cancelled) return;
     queryBusy = '';
+    if (reply.error) {
+      queryError = reply.error;
+      sortColIndex = appliedSortCol;
+      sortAsc = appliedSortAsc;
+      updateSortIndicators();
+      updateStatus();
+      return;
+    }
+    queryError = '';
+    appliedSortCol = sortColIndex;
+    appliedSortAsc = sortAsc;
     viewId = reply.view;
     viewCount = reply.count || 0;
     renderKey = '';
@@ -464,7 +480,10 @@ function updateStatus() {
   var cut = [];
   if (fileRows > maxRows) cut.push(fmt(maxRows) + ' of ' + fmt(fileRows) + (indexComplete ? '' : '+') + ' rows');
   if (totalCols > colCount) cut.push(fmt(colCount) + ' of ' + fmt(totalCols) + ' columns');
-  if (cut.length) {
+  if (queryError) {
+    notice.textContent = queryError;
+    notice.style.display = 'block';
+  } else if (cut.length) {
     notice.textContent = 'Showing first ' + cut.join(' and ');
     notice.style.display = 'block';
   } else {

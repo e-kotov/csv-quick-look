@@ -31,7 +31,7 @@ class PreviewViewController: NSViewController, QLPreviewingController {
     private var nextViewID = 1
     private var startTime = Date()
 
-    private let indexQueue = DispatchQueue(label: "csvquicklook.index", qos: .userInitiated)
+    private let indexQueue = DispatchQueue(label: "csvquicklook.index", qos: .userInitiated, attributes: .concurrent)
     private let readQueue = DispatchQueue(label: "csvquicklook.read", qos: .userInitiated, attributes: .concurrent)
     private let queryQueue = DispatchQueue(label: "csvquicklook.query", qos: .userInitiated)
     private var indexCancellation = CSVCancellation()
@@ -68,13 +68,23 @@ class PreviewViewController: NSViewController, QLPreviewingController {
         indexQueue.async { [weak self] in
             let document: CSVDocument
             do {
-                document = try CSVDocument(url: url, delimiter: autoDetect ? nil : UInt8(ascii: ","))
+                document = try CSVDocument(
+                    url: url, delimiter: autoDetect ? nil : UInt8(ascii: ","),
+                    isCancelled: { indexCancellation.isCancelled })
+            } catch CSVDocumentError.cancelled {
+                handler(nil)
+                return
             } catch {
                 handler(error)
                 return
             }
+            if indexCancellation.isCancelled { handler(nil); return }
             document.indexNextChunk()
-            let firstPage = document.pageRows(0..<min(Self.pageSize, maxRows), maxCellLength: Self.pageCellLength)
+            if indexCancellation.isCancelled { handler(nil); return }
+            let firstPage = document.pageRows(
+                0..<min(Self.pageSize, maxRows), maxCellLength: Self.pageCellLength,
+                isCancelled: { indexCancellation.isCancelled })
+            if indexCancellation.isCancelled { handler(nil); return }
             // Long rows make smaller pages, so that each page stays about the same size.
             let pageSize = Self.rowsPerPage(firstPage)
             let status = document.indexStatus
@@ -274,12 +284,25 @@ class PreviewViewController: NSViewController, QLPreviewingController {
             let maxRows = self.maxRows
             let started = Date()
             queryQueue.async { [weak self] in
+                var memoryLimitReached = false
                 let view = document.makeView(
                     filter: filter, sortColumn: sortColumn, ascending: ascending, limit: maxRows,
-                    isCancelled: { cancellation.isCancelled })
+                    isCancelled: { cancellation.isCancelled },
+                    onMemoryLimitReached: { memoryLimitReached = true })
                 DispatchQueue.main.async {
                     defer { self?.reportSourceChangeIfNeeded(document) }
-                    guard let self, let view, !cancellation.isCancelled else {
+                    guard let self, !cancellation.isCancelled else {
+                        reply(["cancelled": true], nil)
+                        return
+                    }
+                    if memoryLimitReached {
+                        let action = sortColumn != nil ? "sort" : "filter"
+                        reply([
+                            "error": "Too much data to \(action) within the memory limit. Narrow the filter and try again."
+                        ], nil)
+                        return
+                    }
+                    guard let view else {
                         reply(["cancelled": true], nil)
                         return
                     }

@@ -794,6 +794,155 @@ final class CSVDocumentTests: XCTestCase {
         XCTAssertGreaterThan(full, 10, "an uncancelled sort of this size checks many times")
     }
 
+    // MARK: External PR review fixes (2026-12-08)
+
+    func testQueryMemoryLimitStopsSortAndFilter() throws {
+        var lines = ["id,text"]
+        for i in 0..<200 {
+            lines.append("\(i),\(String(repeating: "x", count: 400))_\(i)")
+        }
+        let doc = try document(lines.joined(separator: "\n"))
+
+        var sortLimited = false
+        let tooTightSort = doc.makeView(
+            filter: "", sortColumn: 1, ascending: true, maxMemoryBytes: 8_000,
+            onMemoryLimitReached: { sortLimited = true })
+        XCTAssertNil(tooTightSort)
+        XCTAssertTrue(sortLimited)
+
+        var filterLimited = false
+        let tooTightFilter = doc.makeView(
+            filter: "xxx", sortColumn: nil, ascending: true, maxMemoryBytes: 1_000,
+            onMemoryLimitReached: { filterLimited = true })
+        XCTAssertNil(tooTightFilter)
+        XCTAssertTrue(filterLimited)
+
+        var unlimitedTriggered = false
+        let ok = doc.makeView(
+            filter: "xxx", sortColumn: 1, ascending: true, maxMemoryBytes: 1 << 20,
+            onMemoryLimitReached: { unlimitedTriggered = true })
+        XCTAssertNotNil(ok)
+        XCTAssertFalse(unlimitedTriggered)
+        XCTAssertEqual(ok?.count, 200)
+    }
+
+    func testForEachRowBoundsHugeUnfinishedRow() {
+        let huge = "a," + String(repeating: "z", count: 20_000) + "\nb,after\n"
+        let source = CSVMemorySource(Array(huge.utf8))
+        var seen: [(row: Int, rangeLen: Int, sliceLen: Int, tail: String)] = []
+        CSVDocument.forEachRow(in: source, delimiter: 0x2C, from: 0, chunkSize: 1_024, maxRowBytes: 2_048) { row, range, bytes in
+            let text = String(decoding: bytes.suffix(5), as: UTF8.self)
+            seen.append((row, range.count, bytes.count, text))
+            return true
+        }
+        XCTAssertEqual(seen.count, 2)
+        XCTAssertGreaterThan(seen[0].rangeLen, 20_000)
+        XCTAssertLessThanOrEqual(seen[0].sliceLen, 2_048)
+        XCTAssertEqual(seen[1].tail, "fter\n")
+
+        // With onRowLimitReached (as used by makeView), a huge unfinished row stops early
+        // without reading the rest of the file.
+        let counting = CountingSource(Array(huge.utf8))
+        var hitLimit = false
+        CSVDocument.forEachRow(
+            in: counting, delimiter: 0x2C, from: 0, chunkSize: 1_024, maxRowBytes: 2_048,
+            onRowLimitReached: { hitLimit = true }
+        ) { _, _, _ in true }
+        XCTAssertTrue(hitLimit)
+        XCTAssertLessThan(counting.bytesRead, 5_000)
+    }
+
+    func testURLInitHonorsCancellation() throws {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("csvql-cancel-\(UUID().uuidString).csv")
+        defer { try? FileManager.default.removeItem(at: url) }
+        try "a,b\n1,2\n".write(to: url, atomically: true, encoding: .utf8)
+        XCTAssertThrowsError(try CSVDocument(url: url, isCancelled: { true })) {
+            XCTAssertEqual($0 as? CSVDocumentError, .cancelled)
+        }
+    }
+
+    func testDisplayAndFilterAgreeOnEncodingOfLongField() throws {
+        // Case 1: valid UTF-8 "café" at the start, > 8 KB of ASCII, then a stray Windows-1252 0xE9 byte.
+        var longField = Array("café".utf8)
+        longField.append(contentsOf: repeatElement(UInt8(ascii: "a"), count: CSVTextDecoder.encodingSampleBytes + 500))
+        longField.append(0xE9)
+        var csv = Array("v\n".utf8)
+        csv.append(contentsOf: longField)
+        csv.append(0x0A)
+        let doc1 = try CSVDocument(source: CSVMemorySource(csv))
+        doc1.buildIndex()
+        let shown1 = doc1.pageRows(0..<1, maxCellLength: 200).rows[0][0]
+        XCTAssertTrue(shown1.hasPrefix("café"), "expected UTF-8 café, got \(shown1.prefix(12))")
+        let view1 = doc1.makeView(filter: "café", sortColumn: nil, ascending: true)
+        XCTAssertEqual(view1?.count, 1)
+
+        // Case 2: UTF-8 "café" bytes + 900 ASCII bytes + stray 0xE9 inside encodingSampleBytes,
+        // displayed with maxCellLength 200 (prefix < 900 bytes): display and filter must still agree.
+        var mediumField = Array("café".utf8)
+        mediumField.append(contentsOf: repeatElement(UInt8(ascii: "a"), count: 900))
+        mediumField.append(0xE9)
+        var csv2 = Array("v\n".utf8)
+        csv2.append(contentsOf: mediumField)
+        csv2.append(0x0A)
+        let doc2 = try CSVDocument(source: CSVMemorySource(csv2))
+        doc2.buildIndex()
+        let shown2 = doc2.pageRows(0..<1, maxCellLength: 200).rows[0][0]
+        let prefixToken = String(shown2.prefix(5))
+        let view2 = doc2.makeView(filter: prefixToken, sortColumn: nil, ascending: true)
+        XCTAssertEqual(view2?.count, 1, "filter for displayed prefix '\(prefixToken)' must match")
+    }
+
+    func testNumericSortOrdersLarge64BitIntegersExactly() throws {
+        let csv = """
+        v
+        9007199254740993
+        9007199254740992
+        9007199254740994
+        -9007199254740992
+        -9007199254740993
+        9223372036854775807
+        9223372036854775806
+        -9223372036854775808
+        18446744073709551615
+        18446744073709551614
+        100.5
+        100
+        -100
+        -100.5
+        9007199254740992.0
+        """
+        let doc = try document(csv)
+        let asc = try XCTUnwrap(doc.makeView(filter: "", sortColumn: 0, ascending: true))
+        let sortedAsc = doc.rows(in: asc, 0..<asc.count).map { $0[0] }
+        XCTAssertEqual(sortedAsc, [
+            "-9223372036854775808",
+            "-9007199254740993",
+            "-9007199254740992",
+            "-100.5",
+            "-100",
+            "100",
+            "100.5",
+            "9007199254740992",
+            "9007199254740992.0",
+            "9007199254740993",
+            "9007199254740994",
+            "9223372036854775806",
+            "9223372036854775807",
+            "18446744073709551614",
+            "18446744073709551615",
+        ])
+        // Verify strict weak ordering across every pair of keys (antisymmetry & transitivity).
+        let keys = sortedAsc.map { CSVSortKey($0) }
+        for i in 0..<keys.count {
+            for j in 0..<keys.count {
+                let cij = keys[i].compare(keys[j])
+                let cji = keys[j].compare(keys[i])
+                XCTAssertEqual(cij, -cji)
+                if i < j { XCTAssertLessThanOrEqual(cij, 0) }
+            }
+        }
+    }
+
     // MARK: Agreement with the original parser
 
     /// On LF-only input the new parser must agree with the original String-based one.
