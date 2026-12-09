@@ -862,34 +862,73 @@ final class CSVDocumentTests: XCTestCase {
     }
 
     func testDisplayAndFilterAgreeOnEncodingOfLongField() throws {
-        // Case 1: valid UTF-8 "café" at the start, > 8 KB of ASCII, then a stray Windows-1252 0xE9 byte.
-        var longField = Array("café".utf8)
-        longField.append(contentsOf: repeatElement(UInt8(ascii: "a"), count: CSVTextDecoder.encodingSampleBytes + 500))
-        longField.append(0xE9)
-        var csv = Array("v\n".utf8)
-        csv.append(contentsOf: longField)
-        csv.append(0x0A)
-        let doc1 = try CSVDocument(source: CSVMemorySource(csv))
+        // Case 1: valid UTF-8 "café" bytes + 9 KB of ASCII + stray Windows-1252 0xE9 byte.
+        // Display and filter both inspect the full field and pick Windows-1252 consistently.
+        var mixedField = Array("café".utf8)
+        mixedField.append(contentsOf: repeatElement(UInt8(ascii: "a"), count: 9_000))
+        mixedField.append(0xE9)
+        var csv1 = Array("v\n".utf8)
+        csv1.append(contentsOf: mixedField)
+        csv1.append(0x0A)
+        let doc1 = try CSVDocument(source: CSVMemorySource(csv1))
         doc1.buildIndex()
         let shown1 = doc1.pageRows(0..<1, maxCellLength: 200).rows[0][0]
-        XCTAssertTrue(shown1.hasPrefix("café"), "expected UTF-8 café, got \(shown1.prefix(12))")
-        let view1 = doc1.makeView(filter: "café", sortColumn: nil, ascending: true)
-        XCTAssertEqual(view1?.count, 1)
+        let prefix1 = String(shown1.prefix(5))
+        let view1Prefix = doc1.makeView(filter: prefix1, sortColumn: nil, ascending: true)
+        XCTAssertEqual(view1Prefix?.count, 1, "filter for displayed prefix '\(prefix1)' must match")
+        let view1Late = doc1.makeView(filter: "é", sortColumn: nil, ascending: true)
+        XCTAssertEqual(view1Late?.count, 1, "filter must also match trailing Windows-1252 é")
 
-        // Case 2: UTF-8 "café" bytes + 900 ASCII bytes + stray 0xE9 inside encodingSampleBytes,
-        // displayed with maxCellLength 200 (prefix < 900 bytes): display and filter must still agree.
-        var mediumField = Array("café".utf8)
-        mediumField.append(contentsOf: repeatElement(UInt8(ascii: "a"), count: 900))
-        mediumField.append(0xE9)
+        // Case 2: Pure ASCII for > 10 KB, followed by Windows-1252 0xE9 ('é') well past 8 KiB.
+        var lateCP1252 = Array(repeating: UInt8(ascii: "a"), count: 10_000)
+        lateCP1252.append(0xE9)
         var csv2 = Array("v\n".utf8)
-        csv2.append(contentsOf: mediumField)
+        csv2.append(contentsOf: lateCP1252)
         csv2.append(0x0A)
         let doc2 = try CSVDocument(source: CSVMemorySource(csv2))
         doc2.buildIndex()
-        let shown2 = doc2.pageRows(0..<1, maxCellLength: 200).rows[0][0]
-        let prefixToken = String(shown2.prefix(5))
-        let view2 = doc2.makeView(filter: prefixToken, sortColumn: nil, ascending: true)
-        XCTAssertEqual(view2?.count, 1, "filter for displayed prefix '\(prefixToken)' must match")
+        let view2 = doc2.makeView(filter: "é", sortColumn: nil, ascending: true)
+        XCTAssertEqual(view2?.count, 1, "long Windows-1252 field with late non-ASCII byte must match")
+
+        // Case 3: Pure ASCII for > 10 KB, followed by valid UTF-8 "café".
+        var lateUTF8 = Array(repeating: UInt8(ascii: "a"), count: 10_000)
+        lateUTF8.append(contentsOf: "café".utf8)
+        var csv3 = Array("v\n".utf8)
+        csv3.append(contentsOf: lateUTF8)
+        csv3.append(0x0A)
+        let doc3 = try CSVDocument(source: CSVMemorySource(csv3))
+        doc3.buildIndex()
+        let view3 = doc3.makeView(filter: "café", sortColumn: nil, ascending: true)
+        XCTAssertEqual(view3?.count, 1)
+    }
+
+    func testHugeHeaderAndRowAfterMaxRowsDoNotRejectQuery() throws {
+        // 50 KB header, 3 short data rows, then a 50 KB row after the Max Rows limit (limit: 3).
+        let hugeHeader = "a," + String(repeating: "h", count: 50_000)
+        let hugeTail = "99," + String(repeating: "z", count: 50_000)
+        let csv = "\(hugeHeader)\n3,c\n1,a\n2,b\n\(hugeTail)\n"
+        let doc = try document(csv)
+
+        var limitHit = false
+        let view = doc.makeView(
+            filter: "", sortColumn: 0, ascending: true, limit: 3, maxMemoryBytes: 8_000,
+            onMemoryLimitReached: { limitHit = true })
+        XCTAssertFalse(limitHit)
+        let resolved = try XCTUnwrap(view)
+        XCTAssertEqual(doc.rows(in: resolved, 0..<resolved.count).map { $0[0] }, ["1", "2", "3"])
+    }
+
+    func testSortComparesFullLongValuesBeyondMaxCellLength() throws {
+        let prefix = String(repeating: "a", count: 2_500)
+        let csv = "id,v\n1,\(prefix)z\n2,\(prefix)a\n3,\(prefix)m\n"
+        let doc = try CSVDocument(source: CSVMemorySource(Array(csv.utf8)))
+        doc.buildIndex()
+        XCTAssertEqual(doc.maxCellLength, 2_000)
+
+        let asc = try XCTUnwrap(doc.makeView(filter: "", sortColumn: 1, ascending: true))
+        XCTAssertEqual(doc.rows(in: asc, 0..<asc.count).map { $0[0] }, ["2", "3", "1"])
+        let desc = try XCTUnwrap(doc.makeView(filter: "", sortColumn: 1, ascending: false))
+        XCTAssertEqual(doc.rows(in: desc, 0..<desc.count).map { $0[0] }, ["1", "3", "2"])
     }
 
     func testNumericSortOrdersLarge64BitIntegersExactly() throws {
