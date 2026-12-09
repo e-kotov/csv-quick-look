@@ -1,13 +1,14 @@
 import Foundation
 
-struct CSVParseResult {
+struct LegacyCSVParseResult {
     let headers: [String]
     let rows: [[String]]
     let totalRowCount: Int
     let delimiter: Character
 }
 
-enum CSVParser {
+// The original String-based parser, kept only as a reference for differential tests.
+enum LegacyCSVParser {
 
     static func decode(_ data: Data) -> String? {
         // BOM detection
@@ -56,7 +57,7 @@ enum CSVParser {
         } ?? ","
     }
 
-    static func parse(_ string: String, delimiter: Character? = nil, maxRows: Int = 100_000) -> CSVParseResult {
+    static func parse(_ string: String, delimiter: Character? = nil, maxRows: Int = 100_000) -> LegacyCSVParseResult {
         let sample = String(string.prefix(2048))
         let delim = delimiter ?? detectDelimiter(in: sample)
 
@@ -78,7 +79,7 @@ enum CSVParser {
         }
 
         guard !parsedRows.isEmpty else {
-            return CSVParseResult(headers: [], rows: [], totalRowCount: 0, delimiter: delim)
+            return LegacyCSVParseResult(headers: [], rows: [], totalRowCount: 0, delimiter: delim)
         }
 
         let headers = parsedRows[0]
@@ -95,7 +96,7 @@ enum CSVParser {
         }
 
         // totalRowCount includes the header row; subtract 1
-        return CSVParseResult(
+        return LegacyCSVParseResult(
             headers: headers,
             rows: Array(dataRows),
             totalRowCount: max(0, totalRowCount - 1),
