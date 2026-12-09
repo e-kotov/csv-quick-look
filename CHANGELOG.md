@@ -3,11 +3,13 @@
 All notable changes to CSV Quick Look are documented here.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
-## [Unreleased]
+## [1.1.0] – 2026-12-09
 
 ### Changed
 - Large files open almost instantly: the preview reads only the first rows, then indexes the rest of the file in the background and fetches rows as you scroll, instead of loading and parsing the whole file first. Opening a 205 MB file previously took several seconds of parsing alone; under Quick Look the first rows are now drawn about 0.25 s after the preview opens
-- Sorting and filtering run natively over all rows (up to the max-rows setting) instead of in JavaScript; blank cells sort last
+- Sorting and filtering run natively over all rows (up to the max-rows setting) instead of in JavaScript; blank cells sort last, sort keys use full cell values, and 64-bit integers (`Int64`/`UInt64`) compare exactly before falling back to floating-point comparison
+- Sort and filter queries bound memory usage to 128 MB and unfinished-row scans to 16 MB (exempting the header row and stopping once the row limit is reached), reporting a clear error while keeping the active view usable
+- Per-field encoding detection validates the entire field as RFC 3629 UTF-8 and rejects undefined Windows-1252 bytes (`0x81`, `0x8D`, `0x8F`, `0x90`, `0x9D`), using identical decoding for display, sorting, and filtering
 - Very long cells are shortened in the table; hover a cell to see up to 2,000 characters
 - The delimiter is detected from how consistently each candidate splits the first rows into the same number of fields, rather than from how often it occurs, so a TSV whose cells contain many commas is no longer shown as one column; `.tsv` and `.tab` files prefer tab when candidates are equally consistent
 - The filter is case-insensitive and matches text as it is shown: escaped quotes (`""`) count as one quote, and a cell is searched in the encoding it is displayed in

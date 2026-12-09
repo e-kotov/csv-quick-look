@@ -9,6 +9,7 @@ permissions:
 
 jobs:
   build:
+    if: github.repository == 'adamorad/csv-quick-look'
     runs-on: macos-latest
 
     steps:
